@@ -1,0 +1,35 @@
+-- Confirmation des écoles par e-mail. Supabase > SQL Editor > coller tout > Run (une seule fois)
+-- AVANT : remplacez VOTRE_CLE_RESEND et VOTRE_EMAIL. Ne publiez jamais ce fichier (pas sur GitHub).
+create extension if not exists pg_net;
+alter table schools add column if not exists approved boolean not null default true;
+alter table schools alter column approved set default false;
+create table approvals(school_id uuid primary key references schools on delete cascade, token uuid not null default gen_random_uuid());
+alter table approvals enable row level security;
+
+create or replace function my_school() returns uuid language sql stable security definer set search_path=public as
+$$ select m.school_id from members m join schools s on s.id=m.school_id where m.user_id=auth.uid() and s.approved $$;
+create or replace function my_role() returns text language sql stable security definer set search_path=public as
+$$ select m.role from members m join schools s on s.id=m.school_id where m.user_id=auth.uid() and s.approved $$;
+
+create function notify_school() returns trigger language plpgsql security definer set search_path=public as $$
+declare t uuid; meta jsonb; begin
+  insert into approvals(school_id) values(new.id) returning token into t;
+  select raw_user_meta_data into meta from auth.users where id=auth.uid();
+  perform net.http_post(
+    url := 'https://api.resend.com/emails',
+    headers := jsonb_build_object('Authorization','Bearer VOTRE_CLE_RESEND','Content-Type','application/json'),
+    body := jsonb_build_object('from','Scolarix <onboarding@resend.dev>','to','VOTRE_EMAIL',
+      'subject','Nouvelle école à confirmer : '||new.name,
+      'text','École : '||new.name||E'\nDirecteur : '||coalesce(meta->>'nom','')||E'\nContact : '||coalesce(meta->>'contact','')||
+        E'\n\nPour confirmer :\nhttps://vilansgraphix-ux.github.io/registre-scolaire/?approve='||t));
+  return new;
+end $$;
+create trigger on_new_school after insert on schools for each row execute function notify_school();
+
+create function approve_school(t uuid) returns text language plpgsql security definer set search_path=public as $$
+declare n text; begin
+  update schools set approved=true where id=(select school_id from approvals where token=t) returning name into n;
+  delete from approvals where token=t;
+  return n;
+end $$;
+grant execute on function approve_school(uuid) to anon, authenticated;
